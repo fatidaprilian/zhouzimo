@@ -175,10 +175,10 @@ struct scan_control {
 
 /*
  * From 0 .. 100.  Higher means more swappy.
- * E404: 100 for Android + ZRAM + MGLRU to balance anon/file
- * and avoid file thrash -> sudden anon swap storm (stutter).
+ * Default 60 (30:70 anon:file MGLRU weight) to avoid filling 6 GiB
+ * pure-LZ4 ZRAM prematurely while free RAM is still available.
  */
-int vm_swappiness = 100;
+int vm_swappiness = 60;
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
@@ -4219,12 +4219,12 @@ static bool age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
 	return true;
 }
 
-/* to protect the working set of the last N jiffies
- * E404: default 0 on mobile to avoid aging stalls under
- * medium-high pressure (stutter). Tunable via
- * /sys/kernel/mm/lru_gen/min_ttl_ms if working set needs protection.
+/*
+ * Protect the working set of the last N jiffies (1000 ms default) to
+ * prevent active file-cache thrashing when swap approaches full.
+ * Tunable via /sys/kernel/mm/lru_gen/min_ttl_ms.
  */
-static unsigned long lru_gen_min_ttl __read_mostly = 0;
+static unsigned long lru_gen_min_ttl __read_mostly = HZ;
 
 static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
