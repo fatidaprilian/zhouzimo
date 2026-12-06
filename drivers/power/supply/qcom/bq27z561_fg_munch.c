@@ -452,10 +452,8 @@ static int fg_read_word(struct bq_fg_chip *bq, u8 reg, u16 *val)
 {
 	int ret;
 
-	if (bq->skip_reads) {
-		*val = 0;
-		return 0;
-	}
+	if (bq->skip_reads)
+		return -EBUSY;
 
 	mutex_lock(&bq->i2c_rw_lock);
 	ret = __fg_read_word(bq->client, reg, val);
@@ -955,7 +953,9 @@ static int fg_read_rsoc(struct bq_fg_chip *bq)
 #define HOLD_ONE_PERCENT_COUNT 5
 static int fg_read_system_soc(struct bq_fg_chip *bq)
 {
-	int soc, curr, temp, raw_soc, bat_soc;
+	int soc, temp, raw_soc, bat_soc;
+	int curr = 0;
+	bool force_update;
 	static ktime_t last_change_time = -1;
 	static int hold_soc_count;
 	static bool hold_flag = true;
@@ -965,17 +965,19 @@ static int fg_read_system_soc(struct bq_fg_chip *bq)
 	int status = 0;
 	union power_supply_propval pval = {0, };
 
+	if (bq->skip_reads && bq->last_soc >= 0)
+		return bq->last_soc;
+
 	bat_soc = fg_read_rsoc(bq);
 	raw_soc = fg_get_raw_soc(bq);
-	if (bq->charge_full) {
-		if (raw_soc > BQ_REPORT_FULL_SOC)
-			soc = 100;
-		else if (raw_soc > BQ_CHARGE_FULL_SOC)
-			soc = 99;
-		bq->update_now = true;
-	}
+	if (raw_soc <= 0 && bat_soc > 5 && bq->batt_volt > 3550)
+		raw_soc = bat_soc * 100;
 
-	fg_read_current(bq, &curr);
+	if (bq->charge_full)
+		bq->update_now = true;
+
+	if (fg_read_current(bq, &curr) < 0 && bq->batt_curr != -ENODATA)
+		curr = bq->batt_curr;
 	temp = fg_read_temperature(bq);
 	if (bq->batt_psy) {
 		power_supply_get_property(bq->batt_psy,
@@ -983,6 +985,7 @@ static int fg_read_system_soc(struct bq_fg_chip *bq)
 		status = pval.intval;
 	}
 
+	force_update = bq->update_now;
 	soc = bq_battery_soc_smooth_tracking(bq, raw_soc, bat_soc, temp, curr);
 
 	if (raw_soc > HW_REPORT_FULL_SOC || status == POWER_SUPPLY_STATUS_FULL) {
@@ -1029,28 +1032,36 @@ static int fg_read_system_soc(struct bq_fg_chip *bq)
 		bq->last_soc = soc;
 
 	if (bq->last_soc != soc) {
-		if (abs(soc - bq->last_soc) > 1) {
+		if (force_update) {
+			last_change_time = ktime_get();
+			bq->last_soc = soc;
+		} else if (abs(soc - bq->last_soc) > 1) {
 			calc_delta_time(last_change_time, &change_delta);
 			unit_time = 10000;
 			delta_time = change_delta / unit_time;
 			soc_changed = min(1, delta_time);
-			if(soc_changed){
+			if (soc_changed)
 				last_change_time = ktime_get();
-			}
 
 			bq_dbg(PR_OEM, "avoid jump soc = %d last_soc = %d soc_change = %d state = %d ,delta_time = %d\n",
-									soc,bq->last_soc ,soc_changed,status,change_delta);
+			       soc, bq->last_soc, soc_changed, status, change_delta);
 
-			if (status == POWER_SUPPLY_STATUS_CHARGING) {
+			if (status == POWER_SUPPLY_STATUS_CHARGING ||
+			    status == POWER_SUPPLY_STATUS_FULL) {
 				if (soc > bq->last_soc) {
 					soc = bq->last_soc + soc_changed;
 					bq->last_soc = soc;
 				} else {
 					soc = bq->last_soc;
 				}
-			} else if (status != POWER_SUPPLY_STATUS_FULL) {
+			} else {
 				if (soc < bq->last_soc) {
 					soc = bq->last_soc - soc_changed;
+					bq->last_soc = soc;
+				} else if (soc > bq->last_soc + 5 &&
+					   raw_soc > 1000 &&
+					   bq->batt_volt > 3600) {
+					soc = bq->last_soc + soc_changed;
 					bq->last_soc = soc;
 				} else {
 					soc = bq->last_soc;
@@ -1165,6 +1176,9 @@ static int fg_read_fcc(struct bq_fg_chip *bq)
 		return 0;
 	}
 
+	if (bq->skip_reads)
+		return bq->last_fcc;
+
 	ret = fg_read_word(bq, bq->regs[BQ_FG_REG_FCC], &fcc);
 	if (ret < 0) {
 		bq_dbg(PR_OEM, "could not read FCC, ret=%d\n", ret);
@@ -1172,7 +1186,10 @@ static int fg_read_fcc(struct bq_fg_chip *bq)
 		return fcc;
 	}
 
-	bq->last_fcc = fcc;
+	if (fcc > 0)
+		bq->last_fcc = fcc;
+	else if (bq->last_fcc > 0)
+		return bq->last_fcc;
 
 	return fcc;
 }
@@ -1186,6 +1203,9 @@ static int fg_read_rm(struct bq_fg_chip *bq)
 		bq_dbg(PR_OEM, "RemainingCapacity command not supported!\n");
 		return 0;
 	}
+
+	if (bq->skip_reads)
+		return bq->last_rm;
 
 	ret = fg_read_word(bq, bq->regs[BQ_FG_REG_RM], &rm);
 
@@ -1557,6 +1577,7 @@ static int fg_get_property(struct power_supply *psy, enum power_supply_property 
 			val->intval = 15;
 			break;
 		}
+		mutex_lock(&bq->data_lock);
 		val->intval = fg_read_system_soc(bq);
 
 		if (bq->force_soc_enable) {
@@ -1566,6 +1587,7 @@ static int fg_get_property(struct power_supply *psy, enum power_supply_property 
 		}
 
 		bq->batt_soc = val->intval;
+		mutex_unlock(&bq->data_lock);
 
 		//add shutdown delay feature
 		if (bq->shutdown_delay_enable) {
@@ -1740,6 +1762,10 @@ static int fg_get_property(struct power_supply *psy, enum power_supply_property 
 	case POWER_SUPPLY_PROP_CHIP_OK:
 		if (bq->fake_chip_ok != -EINVAL) {
 			val->intval = bq->fake_chip_ok;
+			break;
+		}
+		if (bq->skip_reads) {
+			val->intval = (bq->chip_ok < 0) ? 0 : 1;
 			break;
 		}
 		bq->chip_ok = fg_read_word(bq, bq->regs[BQ_FG_REG_BATT_STATUS], &flags);
@@ -2429,11 +2455,15 @@ static void fg_update_status(struct bq_fg_chip *bq)
 	static int last_st[FG_MAX_INDEX];
 	static int last_soc[FG_MAX_INDEX];
 	static int last_temp[FG_MAX_INDEX];
+	int volt;
+
 	mutex_lock(&bq->data_lock);
 
-	bq->batt_soc = fg_read_system_soc(bq);
-	bq->batt_volt = fg_read_volt(bq);
+	volt = fg_read_volt(bq);
+	if (volt > 0)
+		bq->batt_volt = volt;
 	fg_read_current(bq, &bq->batt_curr);
+	bq->batt_soc = fg_read_system_soc(bq);
 	bq->batt_temp = fg_read_temperature(bq);
 	bq->batt_st = fg_get_batt_status(bq);
 	bq->batt_rm = fg_read_rm(bq);
