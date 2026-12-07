@@ -27,6 +27,7 @@
 
 struct cass_cpu_cand {
 	int cpu;
+	int eff_rank;
 	unsigned int exit_lat;
 	unsigned long cap;
 	unsigned long cap_max;
@@ -93,6 +94,55 @@ bool cass_prime_cpu(const struct cass_cpu_cand *c)
 	       arch_scale_cpu_capacity(nr_cpu_ids - 2) != SCHED_CAPACITY_SCALE;
 }
 
+/*
+ * Classify @c into a demand-driven efficiency tier (lower is preferred):
+ *   0: Silver within efficient SVS band (<=60% stay, <=50% demote), or
+ *      sync-hot Gold core already running alone (preserves L1/L2 & avoids
+ *      waking a sleeping Silver core from rail-pc).
+ *   1: Gold within efficient band (<=70% stay, <=60% demote from Prime).
+ *   2: Prime, RT tasks, strong uclamp_min (> Silver min OPP), or over-knee
+ *      load — falls through to full CASS placement.
+ */
+static __always_inline
+int cass_cpu_eff_rank(const struct cass_cpu_cand *c,
+		      unsigned long p_util, unsigned long prev_cap_orig,
+		      unsigned long uc_min, bool sync_on_this, bool rt)
+{
+	unsigned long eff_util;
+
+	if (rt || cass_prime_cpu(c))
+		return 2;
+
+	/*
+	 * On cpu == task_cpu(p), p's util_est is dequeued while sleeping so
+	 * curr->eff_util may reflect only decayed util_avg; floor with p_util
+	 * so waking heavy tasks promote immediately out of lower tiers.
+	 */
+	eff_util = max(c->eff_util, p_util);
+
+	if (c->cap_orig < (SCHED_CAPACITY_SCALE >> 1)) {
+		if (uc_min > arch_scale_min_freq_capacity(c->cpu))
+			return 2;
+
+		if (prev_cap_orig > c->cap_orig) {
+			if (eff_util * 2 <= c->cap_max)
+				return 0;
+		} else if (eff_util * 5 <= c->cap_max * 3) {
+			return 0;
+		}
+		return 2;
+	}
+
+	if (prev_cap_orig > c->cap_orig) {
+		if (eff_util * 5 > c->cap_max * 3)
+			return 2;
+	} else if (eff_util * 10 > c->cap_max * 7) {
+		return 2;
+	}
+
+	return sync_on_this ? 0 : 1;
+}
+
 /* Returns true if @a is a better CPU than @b */
 static __always_inline
 bool cass_cpu_better(const struct cass_cpu_cand *a,
@@ -118,6 +168,10 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 	/* Prefer the CPU that fits the task */
 	if (cass_cmp(fits_capacity(p_util, a->cap_max),
 		     fits_capacity(p_util, b->cap_max)))
+		goto done;
+
+	/* Prefer the more power-efficient tier when both candidates fit */
+	if (cass_cmp(b->eff_rank, a->eff_rank))
 		goto done;
 
 	/* Prefer the CPU that isn't the single fastest one in the system,
@@ -208,7 +262,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 	struct cass_cpu_cand cands[2], *best = cands;
 	int this_cpu = raw_smp_processor_id();
 	unsigned int nr_cands = 1;
-	unsigned long p_util, uc_min;
+	unsigned long p_util, uc_min, prev_cap_orig;
 	bool latency_sensitive;
 	bool has_idle = false;
 	int cidx = 0, cpu, prev_llc_id;
@@ -219,6 +273,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 	 */
 	p_util = rt ? 0 : task_util_est(p);
 	uc_min = uclamp_eff_value(p, UCLAMP_MIN);
+	prev_cap_orig = arch_scale_cpu_capacity(prev_cpu);
 	latency_sensitive = rt || uclamp_latency_sensitive(p);
 
 	/*
@@ -261,7 +316,9 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		curr->cap_orig = arch_scale_cpu_capacity(cpu);
 
 		/* Get the _current_, throttled maximum capacity of this CPU */
-		curr->cap_max = curr->cap_orig - thermal_load_avg(rq);
+		curr->cap_max = curr->cap_orig -
+				min_t(unsigned long, curr->cap_orig - 1,
+				      thermal_load_avg(rq));
 
 		/* Prefer the CPU that more closely meets the uclamp minimum */
 		if (curr->cap_max < uc_min && curr->cap_max < best->cap_max)
@@ -278,11 +335,12 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 			/*
 			 * A non-idle candidate may be better for energy
 			 * efficiency when @p is uclamp boosted above @curr's
-			 * minimum capacity, or when the only idle candidate
-			 * found so far is the prime CPU. Otherwise, prefer idle
-			 * candidates.
+			 * minimum capacity, or when @p doesn't fit @curr, or
+			 * when the only idle candidate found so far is the
+			 * prime CPU. Otherwise, prefer idle candidates.
 			 */
 			if (!has_idle &&
+			    fits_capacity(p_util, curr->cap_max) &&
 			    uc_min <= arch_scale_min_freq_capacity(cpu) &&
 			    !cass_prime_cpu(curr)) {
 				/* Discard any previous non-idle candidate */
@@ -326,6 +384,10 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		 * disregards thermal pressure.
 		 */
 		curr->eff_util = max(curr->util + curr->hard_util, uc_min);
+		curr->eff_rank = cass_cpu_eff_rank(curr, p_util, prev_cap_orig,
+						   uc_min,
+						   sync && cpu == this_cpu &&
+						   curr->nr_running == 1, rt);
 
 		/* Clamp the utilization to the minimum performance threshold */
 		if (curr->util < uc_min)
