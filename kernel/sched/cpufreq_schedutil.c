@@ -253,7 +253,7 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	 * higher than it.
 	 */
 	if (mult_frac(100, freq - h_freq, l_freq - h_freq) < 20)
-		return h_freq;
+		return cpufreq_driver_resolve_freq(policy, h_freq);
 
 	return l_freq;
 }
