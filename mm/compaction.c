@@ -1638,7 +1638,7 @@ typedef enum {
  * Allow userspace to control policy on scanning the unevictable LRU for
  * compactable pages.
  */
-int sysctl_compact_unevictable_allowed __read_mostly = 0;
+int sysctl_compact_unevictable_allowed __read_mostly = 1;
 
 static inline void
 update_fast_start_pfn(struct compact_control *cc, unsigned long pfn)
@@ -1888,7 +1888,7 @@ static isolate_migrate_t isolate_migratepages(struct zone *zone,
 	return cc->nr_migratepages ? ISOLATE_SUCCESS : ISOLATE_NONE;
 }
 
-#define PROACTIVE_COMPACT_ORDER		PAGE_ALLOC_COSTLY_ORDER
+#define PROACTIVE_COMPACT_ORDER		4
 #define PROACTIVE_COMPACT_INTERVAL_MSEC	2000
 #define PROACTIVE_COMPACT_BACKOFF_MSEC	30000
 #define PROACTIVE_COMPACT_MIN_PROGRESS	5

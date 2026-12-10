@@ -4220,11 +4220,10 @@ static bool age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
 }
 
 /*
- * Protect the working set of the last N jiffies (1000 ms default) to
- * prevent active file-cache thrashing when swap approaches full.
- * Tunable via /sys/kernel/mm/lru_gen/min_ttl_ms.
+ * Default to 0 so kswapd does not fire premature kernel OOM kills racing with
+ * Android lmkd when swap approaches full; userspace can raise via min_ttl_ms.
  */
-static unsigned long lru_gen_min_ttl __read_mostly = HZ;
+static unsigned long lru_gen_min_ttl __read_mostly;
 
 static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
@@ -4708,6 +4707,7 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swapp
 {
 	int type;
 	int scanned;
+	int raw_scanned;
 	int reclaimed;
 	int nr_isolated = 0;
 	LIST_HEAD(list);
@@ -4725,6 +4725,7 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swapp
 	spin_lock_irq(&pgdat->lru_lock);
 
 	scanned = isolate_pages(lruvec, sc, swappiness, &type, &list);
+	raw_scanned = scanned;
 
 	if (try_to_inc_min_seq(lruvec, swappiness))
 		scanned++;
@@ -4734,12 +4735,16 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swapp
 
 	spin_unlock_irq(&pgdat->lru_lock);
 
-	if (list_empty(&list))
+	if (list_empty(&list)) {
+		sc->nr_scanned += raw_scanned;
 		return scanned;
+	}
 
 	/* track isolated pages for too_many_isolated() */
 	list_for_each_entry(page, &list, lru)
 		nr_isolated += hpage_nr_pages(page);
+	if (raw_scanned > nr_isolated)
+		sc->nr_scanned += raw_scanned - nr_isolated;
 	if (nr_isolated)
 		mod_node_page_state(pgdat, NR_ISOLATED_ANON + type, nr_isolated);
 retry:
