@@ -336,6 +336,7 @@ int watermark_boost_factor __read_mostly;
 #else
 int watermark_boost_factor __read_mostly = 0;
 #endif
+#define WATERMARK_SCALE_FACTOR_MIN 50
 int watermark_scale_factor = 100;
 
 /*
@@ -8020,8 +8021,15 @@ int watermark_scale_factor_sysctl_handler(struct ctl_table *table, int write,
 	if (rc)
 		return rc;
 
-	if (write)
+	if (write) {
+		/*
+		 * Vendor init overrides watermark_scale_factor down to 1,
+		 * shrinking Normal high-low hysteresis to <3 MiB on 8 GB RAM.
+		 */
+		if (watermark_scale_factor < WATERMARK_SCALE_FACTOR_MIN)
+			watermark_scale_factor = WATERMARK_SCALE_FACTOR_MIN;
 		setup_per_zone_wmarks();
+	}
 
 	return 0;
 }
