@@ -20,6 +20,7 @@
 #define KGSL_MAX_POOLS 4
 #define KGSL_MAX_POOL_ORDER 8
 #define KGSL_MAX_RESERVED_PAGES 4096
+#define KGSL_DEFAULT_POOL_MAX_PAGES (SZ_128M >> PAGE_SHIFT)
 
 /**
  * struct kgsl_page_pool - Structure to hold information for the pool
@@ -563,6 +564,9 @@ static void kgsl_of_get_mempools(struct device_node *parent)
 				&kgsl_pool_max_pages);
 		kgsl_of_parse_mempools(node);
 	}
+
+	if (!kgsl_pool_max_pages)
+		kgsl_pool_max_pages = KGSL_DEFAULT_POOL_MAX_PAGES;
 }
 
 void kgsl_init_page_pools(struct platform_device *pdev)
