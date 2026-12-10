@@ -23,6 +23,7 @@
 #include <linux/buffer_head.h>
 #include <linux/device.h>
 #include <linux/highmem.h>
+#include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/backing-dev.h>
 #include <linux/string.h>
@@ -2583,6 +2584,54 @@ static ssize_t reset_store(struct device *dev,
 	return len;
 }
 
+static int zram_rw_page(struct block_device *bdev, sector_t sector,
+			struct page *page, unsigned int op)
+{
+	int offset, ret;
+	u32 index;
+	struct zram *zram = bdev->bd_disk->private_data;
+
+	if (PageTransHuge(page))
+		return -ENOTSUPP;
+
+	offset = (sector & (SECTORS_PER_PAGE - 1)) << SECTOR_SHIFT;
+	if (unlikely(offset))
+		return -EOPNOTSUPP;
+
+	if (unlikely((u64)sector >= (zram->disksize >> SECTOR_SHIFT)))
+		return -EIO;
+
+	index = sector >> SECTORS_PER_PAGE_SHIFT;
+
+	if (!op_is_write(op)) {
+		zram_slot_lock(zram, index);
+		if (zram_test_flag(zram, index, ZRAM_WB)) {
+			zram_slot_unlock(zram, index);
+			return -EOPNOTSUPP;
+		}
+		ret = zram_read_from_zspool(zram, page, index);
+		if (likely(!ret))
+			zram_accessed(zram, index);
+		zram_slot_unlock(zram, index);
+		if (unlikely(ret < 0))
+			return ret;
+
+		flush_dcache_page(page);
+		page_endio(page, false, 0);
+		return 0;
+	}
+
+	ret = zram_write_page(zram, page, index);
+	if (unlikely(ret < 0))
+		return ret;
+
+	zram_slot_lock(zram, index);
+	zram_accessed(zram, index);
+	zram_slot_unlock(zram, index);
+	page_endio(page, true, 0);
+	return 0;
+}
+
 static int zram_open(struct block_device *bdev, fmode_t mode)
 {
 	int ret = 0;
@@ -2600,6 +2649,7 @@ static int zram_open(struct block_device *bdev, fmode_t mode)
 
 static const struct block_device_operations zram_devops = {
 	.open = zram_open,
+	.rw_page = zram_rw_page,
 	.swap_slot_free_notify = zram_slot_free_notify,
 	.owner = THIS_MODULE
 };
