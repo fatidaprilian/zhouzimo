@@ -728,16 +728,19 @@ static void fts_irq_read_report(void)
 		fts_input_report_a(ts_data);
 #endif
 		mutex_unlock(&ts_data->report_mutex);
-	} else if (++ts_data->comerr_cnt == FTS_COMERR_THRESHOLD) {
-		FTS_ERROR("touch data abnormal %u times in a row, try TP recovery",
-			  ts_data->comerr_cnt);
-		fts_release_all_finger();
-		fts_reset_proc(200);
-		fts_tp_state_recovery(ts_data);
-	} else if (ts_data->comerr_cnt > FTS_COMERR_THRESHOLD) {
-		if (++ts_data->comerr_cool >= FTS_COMERR_COOLDOWN) {
-			ts_data->comerr_cnt = 0;
-			ts_data->comerr_cool = 0;
+	} else if (ret < 0) {
+		/* Ignore ret == 1 (gesture data handled during screen-off). */
+		if (++ts_data->comerr_cnt == FTS_COMERR_THRESHOLD) {
+			FTS_ERROR("touch data abnormal %u times in a row, try TP recovery",
+				  ts_data->comerr_cnt);
+			fts_release_all_finger();
+			fts_reset_proc(200);
+			fts_tp_state_recovery(ts_data);
+		} else if (ts_data->comerr_cnt > FTS_COMERR_THRESHOLD) {
+			if (++ts_data->comerr_cool >= FTS_COMERR_COOLDOWN) {
+				ts_data->comerr_cnt = 0;
+				ts_data->comerr_cool = 0;
+			}
 		}
 	}
 
@@ -832,6 +835,12 @@ static int fts_input_init(struct fts_ts_data *ts_data)
 #if FTS_REPORT_PRESSURE_EN
 	input_set_abs_params(input_dev, ABS_MT_PRESSURE, 0, 0xFF, 0, 0);
 #endif
+	/*
+	 * Grow evdev's ring buffer from the 64-event minimum to 512 events so
+	 * continuous 2+ finger zoom/rotate streams at high polling rates do
+	 * not trigger SYN_DROPPED if InputReader briefly stalls.
+	 */
+	input_set_events_per_packet(input_dev, 60);
 
 	ret = input_register_device(input_dev);
 	if (ret) {
