@@ -137,6 +137,66 @@ jobs:
           sed -i 's|^kernel.string=.*|kernel.string=\\\\ Zhouzimo Kernel (E404R Base) \\\\|' AnyKernel3/anykernel.sh
           sed -i 's| E404R Kernel @ Project113 | Zhouzimo Kernel (Based on E404R @ Project113) |' AnyKernel3/anykernel.sh
 
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("AnyKernel3/anykernel.sh")
+          src = p.read_text()
+
+          replacements = [
+              (
+                  '  miprops="$(file_getprop /vendor/build.prop "ro.vendor.miui.build.region" 2>/dev/null)"\n'
+                  '  if [[ -z "$miprops" ]]; then\n'
+                  '    miprops="$(file_getprop /product/etc/build.prop "ro.miui.build.region" 2>/dev/null)"\n'
+                  '  fi',
+                  '  miprops="$(file_getprop /vendor/build.prop "ro.vendor.miui.build.region" 2>/dev/null)"\n'
+                  '  if [[ -z "$miprops" ]]; then\n'
+                  '    miprops="$(file_getprop /product/etc/build.prop "ro.miui.build.region" 2>/dev/null)"\n'
+                  '  fi\n'
+                  '  if [[ -z "$miprops" ]]; then\n'
+                  '    miprops="$(getprop ro.vendor.miui.build.region 2>/dev/null)"\n'
+                  '  fi\n'
+                  '  if [[ -z "$miprops" ]]; then\n'
+                  '    miprops="$(getprop ro.miui.build.region 2>/dev/null)"\n'
+                  '  fi\n'
+                  '  if [[ -z "$miprops" ]]; then\n'
+                  '    miui_ver="$(getprop ro.miui.ui.version.name 2>/dev/null)"\n'
+                  '    if [[ -z "$miui_ver" ]]; then\n'
+                  '      miui_ver="$(file_getprop /system/system/build.prop "ro.miui.ui.version.name" 2>/dev/null)"\n'
+                  '    fi\n'
+                  '    if [[ -z "$miui_ver" ]]; then\n'
+                  '      miui_ver="$(file_getprop /system/build.prop "ro.miui.ui.version.name" 2>/dev/null)"\n'
+                  '    fi\n'
+                  '    if [[ -n "$miui_ver" ]]; then\n'
+                  '      miprops="mi"\n'
+                  '    fi\n'
+                  '  fi',
+              ),
+              (
+                  '        ui_print "  Selected : Manual Configuration" " "\n'
+                  '        configure_manual',
+                  '        ui_print "  Selected : Manual Configuration" " "\n'
+                  '        sleep 0.5\n'
+                  '        configure_manual',
+              ),
+              (
+                  '    sleep 0.1\n'
+                  '  done\n'
+                  '  echo "$SELECT_RESULT"',
+                  '    sleep 0.1\n'
+                  '  done\n'
+                  '  sleep 0.4\n'
+                  '  echo "$SELECT_RESULT"',
+              ),
+          ]
+
+          for old, new in replacements:
+              assert old in src, f"Missing expected snippet in anykernel.sh:\n{old}"
+              src = src.replace(old, new, 1)
+
+          p.write_text(src)
+          PY
+
           cd AnyKernel3
 
           ZIP_NAME="Zhouzimo-POCO_F4-$(date +%y%m%d-%H%M).zip"
