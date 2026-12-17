@@ -85,13 +85,11 @@ static void zram_free_page(struct zram *zram, size_t index);
 static int zram_read_from_zspool(struct zram *zram, struct page *page,
 				 u32 index);
 
-#define slot_dep_map(zram, index) (&(zram)->table[(index)].dep_map)
-
-static void zram_slot_lock_init(struct zram *zram, u32 index)
+static void zram_slot_lock_init(struct zram *zram)
 {
 	static struct lock_class_key __key;
 
-	lockdep_init_map(slot_dep_map(zram, index), "zram->table[index].lock",
+	lockdep_init_map(&zram->table_lock_map, "zram->table[index].lock",
 			 &__key, 0);
 }
 
@@ -112,8 +110,8 @@ static __must_check bool zram_slot_trylock(struct zram *zram, u32 index)
 	unsigned long *lock = &zram->table[index].flags;
 
 	if (!test_and_set_bit_lock(ZRAM_ENTRY_LOCK, lock)) {
-		mutex_acquire(slot_dep_map(zram, index), 0, 1, _RET_IP_);
-		lock_acquired(slot_dep_map(zram, index), _RET_IP_);
+		mutex_acquire(&zram->table_lock_map, 0, 1, _RET_IP_);
+		lock_acquired(&zram->table_lock_map, _RET_IP_);
 		return true;
 	}
 
@@ -124,16 +122,16 @@ static void zram_slot_lock(struct zram *zram, u32 index)
 {
 	unsigned long *lock = &zram->table[index].flags;
 
-	mutex_acquire(slot_dep_map(zram, index), 0, 0, _RET_IP_);
+	mutex_acquire(&zram->table_lock_map, 0, 0, _RET_IP_);
 	wait_on_bit_lock(lock, ZRAM_ENTRY_LOCK, TASK_UNINTERRUPTIBLE);
-	lock_acquired(slot_dep_map(zram, index), _RET_IP_);
+	lock_acquired(&zram->table_lock_map, _RET_IP_);
 }
 
 static void zram_slot_unlock(struct zram *zram, u32 index)
 {
 	unsigned long *lock = &zram->table[index].flags;
 
-	mutex_release(slot_dep_map(zram, index), 1, _RET_IP_);
+	mutex_release(&zram->table_lock_map, 1, _RET_IP_);
 	clear_and_wake_up_bit(ZRAM_ENTRY_LOCK, lock);
 }
 
@@ -1569,7 +1567,7 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
 
 static bool zram_meta_alloc(struct zram *zram, u64 disksize)
 {
-	size_t num_pages, index;
+	size_t num_pages;
 
 	num_pages = disksize >> PAGE_SHIFT;
 	zram->table = vzalloc(array_size(num_pages, sizeof(*zram->table)));
@@ -1586,8 +1584,7 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
 	if (!huge_class_size)
 		huge_class_size = zs_huge_class_size(zram->mem_pool);
 
-	for (index = 0; index < num_pages; index++)
-		zram_slot_lock_init(zram, index);
+	zram_slot_lock_init(zram);
 
 	return true;
 }
@@ -1810,30 +1807,22 @@ static int write_same_filled_page(struct zram *zram, unsigned long fill,
 static int write_incompressible_page(struct zram *zram, struct page *page,
 				     u32 index)
 {
-	void *src, *tmp;
+	void *src;
 	int ret;
-
-	/*
-	 * Allocate a temporary bounce buffer so we do not hold a kmap_atomic
-	 * mapping while zs_store() is called. zs_store() may sleep in the
-	 * page allocator, which triggers "scheduling while atomic".
-	 */
-	tmp = kmalloc(PAGE_SIZE, GFP_NOIO);
-	if (!tmp)
-		return -ENOMEM;
-
-	src = kmap_atomic(page);
-	memcpy(tmp, src, PAGE_SIZE);
-	kunmap_atomic(src);
 
 	zram_slot_lock(zram, index);
 	zram_free_page(zram, index);
 
-	ret = zs_store(zram->mem_pool, &zram->table[index].handle, tmp,
+	/*
+	 * kmap() is sleepable (unlike kmap_atomic) and a no-op on 64-bit
+	 * !HIGHMEM, avoiding a GFP_NOIO bounce allocation while zs_store()
+	 * may sleep in the page allocator.
+	 */
+	src = kmap(page);
+	ret = zs_store(zram->mem_pool, &zram->table[index].handle, src,
 		       PAGE_SIZE, GFP_NOIO | __GFP_NOWARN |
-		       __GFP_HIGHMEM | __GFP_MOVABLE);
-
-	kfree(tmp);
+		       __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_CMA);
+	kunmap(page);
 
 	if (ret) {
 		zram_slot_unlock(zram, index);
@@ -2461,6 +2450,7 @@ static void zram_destroy_comps(struct zram *zram)
 		zram->comp_algs[prio] = NULL;
 
 	zram_comp_params_reset(zram);
+	comp_algorithm_set(zram, ZRAM_PRIMARY_COMP, default_compressor);
 }
 
 static void zram_reset_device(struct zram *zram)
@@ -2480,7 +2470,6 @@ static void zram_reset_device(struct zram *zram)
 	atomic_set(&zram->pp_in_progress, 0);
 	reset_bdev(zram);
 
-	comp_algorithm_set(zram, ZRAM_PRIMARY_COMP, default_compressor);
 	up_write(&zram->init_lock);
 }
 

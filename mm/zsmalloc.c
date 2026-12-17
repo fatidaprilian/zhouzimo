@@ -1241,7 +1241,6 @@ void *zs_obj_read_begin(struct zs_pool *pool, const struct zs_handle *handle,
 	/* Guarantee we can get zspage from handle safely */
 	read_lock(&pool->lock);
 	obj = handle_to_obj(handle);
-	obj = handle_to_obj(handle);
 	obj_to_location(obj, &page, &obj_idx);
 	zspage = get_zspage(page);
 
