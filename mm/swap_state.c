@@ -465,9 +465,12 @@ struct page *__read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask,
 					  gfp_mask & GFP_RECLAIM_MASK, &shadow);
 		if (likely(!err)) {
 			/* Initiate read into locked page */
-			if (!lru_gen_enabled())
+			if (!lru_gen_enabled()) {
 				SetPageWorkingset(new_page);
-			else if (shadow)
+				spin_lock_irq(&page_pgdat(new_page)->lru_lock);
+				lru_note_cost_page(new_page);
+				spin_unlock_irq(&page_pgdat(new_page)->lru_lock);
+			} else if (shadow)
 				lru_gen_refault(new_page, shadow);
 
 			lru_cache_add_anon(new_page);

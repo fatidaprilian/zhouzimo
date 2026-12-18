@@ -134,6 +134,10 @@ struct scan_control {
 	/* Number of pages freed so far during a call to shrink_zones() */
 	unsigned long nr_reclaimed;
 
+	/* Aggregated IO costs across the reclaim root */
+	unsigned long anon_cost;
+	unsigned long file_cost;
+
 	struct {
 		unsigned int dirty;
 		unsigned int unqueued_dirty;
@@ -174,9 +178,8 @@ struct scan_control {
 #endif
 
 /*
- * From 0 .. 100.  Higher means more swappy.
- * Default 60 (30:70 anon:file MGLRU weight) to avoid filling 6 GiB
- * pure-LZ4 ZRAM prematurely while free RAM is still available.
+ * From 0 .. 200.  Higher means more swappy.
+ * Default 60 to balance anon/file reclaim IO cost on ZRAM.
  */
 int vm_swappiness = 60;
 /*
@@ -1464,6 +1467,8 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 			case PAGE_ACTIVATE:
 				goto activate_locked;
 			case PAGE_SUCCESS:
+				stat->nr_pageout += hpage_nr_pages(page);
+
 				if (PageWriteback(page))
 					goto keep;
 				if (PageDirty(page))
@@ -1932,7 +1937,6 @@ static int too_many_isolated(struct pglist_data *pgdat, int file,
 static noinline_for_stack void
 putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list)
 {
-	struct zone_reclaim_stat *reclaim_stat = &lruvec->reclaim_stat;
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	LIST_HEAD(pages_to_free);
 
@@ -1956,11 +1960,6 @@ putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list)
 		SetPageLRU(page);
 		add_page_to_lru_list(page, lruvec);
 
-		if (PageActive(page)) {
-			int file = page_is_file_cache(page);
-			int numpages = hpage_nr_pages(page);
-			reclaim_stat->recent_rotated[file] += numpages;
-		}
 		if (put_page_testzero(page)) {
 			del_page_from_lru_list(page, lruvec);
 			__clear_page_lru_flags(page);
@@ -2063,7 +2062,6 @@ shrink_inactive_list(unsigned long nr_to_scan, struct lruvec *lruvec,
 	isolate_mode_t isolate_mode = 0;
 	int file = is_file_lru(lru);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
-	struct zone_reclaim_stat *reclaim_stat = &lruvec->reclaim_stat;
 	bool stalled = false;
 
 	while (unlikely(too_many_isolated(pgdat, file, sc))) {
@@ -2090,7 +2088,6 @@ shrink_inactive_list(unsigned long nr_to_scan, struct lruvec *lruvec,
 				     &nr_scanned, sc, isolate_mode, lru);
 
 	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, nr_taken);
-	reclaim_stat->recent_scanned[file] += nr_taken;
 
 	if (current_is_kswapd()) {
 		if (global_reclaim(sc))
@@ -2128,6 +2125,7 @@ shrink_inactive_list(unsigned long nr_to_scan, struct lruvec *lruvec,
 	putback_inactive_pages(lruvec, &page_list);
 
 	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, -nr_taken);
+	lru_note_cost(lruvec, file, stat.nr_pageout);
 
 	spin_unlock_irq(&pgdat->lru_lock);
 
@@ -2237,7 +2235,6 @@ static void shrink_active_list(unsigned long nr_to_scan,
 	LIST_HEAD(l_active);
 	LIST_HEAD(l_inactive);
 	struct page *page;
-	struct zone_reclaim_stat *reclaim_stat = &lruvec->reclaim_stat;
 	unsigned nr_deactivate, nr_activate;
 	unsigned nr_rotated = 0;
 	isolate_mode_t isolate_mode = 0;
@@ -2255,7 +2252,6 @@ static void shrink_active_list(unsigned long nr_to_scan,
 				     &nr_scanned, sc, isolate_mode, lru);
 
 	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, nr_taken);
-	reclaim_stat->recent_scanned[file] += nr_taken;
 
 	__count_vm_events(PGREFILL, nr_scanned);
 	count_memcg_events(lruvec_memcg(lruvec), PGREFILL, nr_scanned);
@@ -2308,11 +2304,6 @@ static void shrink_active_list(unsigned long nr_to_scan,
 	 * Move pages back to the lru list.
 	 */
 	spin_lock_irq(&pgdat->lru_lock);
-	/*
-	 * Rotating pages costs CPU without actually
-	 * progressing toward the reclaim goal.
-	 */
-	reclaim_stat->recent_rotated[file] += nr_rotated;
 
 	nr_activate = move_active_pages_to_lru(lruvec, &l_active, &l_hold, lru);
 	nr_deactivate = move_active_pages_to_lru(lruvec, &l_inactive, &l_hold, lru - LRU_ACTIVE);
@@ -2479,6 +2470,36 @@ enum scan_balance {
 	SCAN_FILE,
 };
 
+#ifdef CONFIG_SWAP
+static inline bool reclaimable_anon_is_low(struct lruvec *lruvec,
+					   struct scan_control *sc)
+{
+	unsigned long anon_pages;
+
+	/*
+	 * A GFP_NOIO reclaimer can only reclaim anon already in swapcache.
+	 * On zRAM (SWP_SYNCHRONOUS_IO), swapcache is near zero; scanning
+	 * anon under GFP_NOIO burns CPU (>150 ms) without reclaiming pages.
+	 */
+	if (sc->gfp_mask & __GFP_IO)
+		return false;
+
+	if (lru_gen_enabled())
+		return false;
+
+	anon_pages = lruvec_lru_size(lruvec, LRU_INACTIVE_ANON, MAX_NR_ZONES) +
+		     lruvec_lru_size(lruvec, LRU_ACTIVE_ANON, MAX_NR_ZONES);
+
+	return total_swapcache_pages() < (anon_pages >> 6);
+}
+#else
+static inline bool reclaimable_anon_is_low(struct lruvec *lruvec,
+					   struct scan_control *sc)
+{
+	return true;
+}
+#endif /* CONFIG_SWAP */
+
 /*
  * Determine how aggressively the anon and file LRU lists should be
  * scanned.  The relative value of each set of LRU lists is determined
@@ -2493,18 +2514,20 @@ static void get_scan_count(struct lruvec *lruvec, struct mem_cgroup *memcg,
 			   unsigned long *lru_pages)
 {
 	int swappiness = mem_cgroup_swappiness(memcg);
-	struct zone_reclaim_stat *reclaim_stat = &lruvec->reclaim_stat;
+	unsigned long anon_cost, file_cost, total_cost;
 	u64 fraction[ANON_AND_FILE];
 	u64 denominator = 0;	/* gcc */
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
-	unsigned long anon_prio, file_prio;
 	enum scan_balance scan_balance;
-	unsigned long anon, file;
 	unsigned long ap, fp;
 	enum lru_list lru;
 
-	/* If we have no swap space, do not bother scanning anon pages. */
-	if (!sc->may_swap || mem_cgroup_get_nr_swap_pages(memcg) <= 0) {
+	/*
+	 * If we have no swap space, or GFP_NOIO with negligible swapcache on
+	 * ZRAM, do not bother scanning anon pages.
+	 */
+	if (!sc->may_swap || mem_cgroup_get_nr_swap_pages(memcg) <= 0 ||
+	    reclaimable_anon_is_low(lruvec, sc)) {
 		scan_balance = SCAN_FILE;
 		goto out;
 	}
@@ -2592,53 +2615,28 @@ static void get_scan_count(struct lruvec *lruvec, struct mem_cgroup *memcg,
 	scan_balance = SCAN_FRACT;
 
 	/*
-	 * With swappiness at 100, anonymous and file have the same priority.
-	 * This scanning priority is essentially the inverse of IO cost.
-	 */
-	anon_prio = swappiness;
-	file_prio = 200 - anon_prio;
-
-	/*
-	 * OK, so we have swap space and a fair amount of page cache
-	 * pages.  We use the recently rotated / recently scanned
-	 * ratios to determine how valuable each cache is.
+	 * Calculate the pressure balance between anon and file pages.
 	 *
-	 * Because workloads change over time (and to avoid overflow)
-	 * we keep these statistics as a floating average, which ends
-	 * up weighing recent references more than old ones.
+	 * The amount of pressure we put on each LRU is inversely proportional
+	 * to the cost of reclaiming each list, as determined by the share of
+	 * pages that are refaulting or paging out, times the relative IO cost
+	 * of swap vs filesystem paging (swappiness). At least a third of the
+	 * pressure is applied before swappiness so neither list is starved.
 	 */
+	total_cost = sc->anon_cost + sc->file_cost;
+	anon_cost = total_cost + sc->anon_cost;
+	file_cost = total_cost + sc->file_cost;
+	total_cost = anon_cost + file_cost;
 
-	anon  = lruvec_lru_size(lruvec, LRU_ACTIVE_ANON, MAX_NR_ZONES) +
-		lruvec_lru_size(lruvec, LRU_INACTIVE_ANON, MAX_NR_ZONES);
-	file  = lruvec_lru_size(lruvec, LRU_ACTIVE_FILE, MAX_NR_ZONES) +
-		lruvec_lru_size(lruvec, LRU_INACTIVE_FILE, MAX_NR_ZONES);
+	ap = swappiness * (total_cost + 1);
+	ap /= anon_cost + 1;
 
-	spin_lock_irq(&pgdat->lru_lock);
-	if (unlikely(reclaim_stat->recent_scanned[0] > anon / 4)) {
-		reclaim_stat->recent_scanned[0] /= 2;
-		reclaim_stat->recent_rotated[0] /= 2;
-	}
-
-	if (unlikely(reclaim_stat->recent_scanned[1] > file / 4)) {
-		reclaim_stat->recent_scanned[1] /= 2;
-		reclaim_stat->recent_rotated[1] /= 2;
-	}
-
-	/*
-	 * The amount of pressure on anon vs file pages is inversely
-	 * proportional to the fraction of recently scanned pages on
-	 * each list that were recently referenced and in active use.
-	 */
-	ap = anon_prio * (reclaim_stat->recent_scanned[0] + 1);
-	ap /= reclaim_stat->recent_rotated[0] + 1;
-
-	fp = file_prio * (reclaim_stat->recent_scanned[1] + 1);
-	fp /= reclaim_stat->recent_rotated[1] + 1;
-	spin_unlock_irq(&pgdat->lru_lock);
+	fp = (200 - swappiness) * (total_cost + 1);
+	fp /= file_cost + 1;
 
 	fraction[0] = ap;
 	fraction[1] = fp;
-	denominator = ap + fp + 1;
+	denominator = ap + fp;
 out:
 	*lru_pages = 0;
 	for_each_evictable_lru(lru) {
@@ -5881,6 +5879,16 @@ static void kswapd_try_clear_hopeless(struct pglist_data *pgdat,
 		pgdat->kswapd_failures = 0;
 }
 
+static struct lruvec *reclaim_root_lruvec(pg_data_t *pgdat,
+					  struct mem_cgroup *root)
+{
+#ifdef CONFIG_MEMCG
+	if (!mem_cgroup_disabled() && !root)
+		root = root_mem_cgroup;
+#endif
+	return mem_cgroup_lruvec(pgdat, root);
+}
+
 static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 {
 	struct reclaim_state *reclaim_state = current->reclaim_state;
@@ -5889,6 +5897,7 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 
 	do {
 		struct mem_cgroup *root = sc->target_mem_cgroup;
+		struct lruvec *root_lruvec = reclaim_root_lruvec(pgdat, root);
 		struct mem_cgroup_reclaim_cookie reclaim = {
 			.pgdat = pgdat,
 			.priority = sc->priority,
@@ -5900,6 +5909,8 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 
 		nr_reclaimed = sc->nr_reclaimed;
 		nr_scanned = sc->nr_scanned;
+		sc->anon_cost = READ_ONCE(root_lruvec->anon_cost);
+		sc->file_cost = READ_ONCE(root_lruvec->file_cost);
 
 		memcg = mem_cgroup_iter(root, NULL, &reclaim);
 		do {

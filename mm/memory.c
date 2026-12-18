@@ -2956,6 +2956,12 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 				__SetPageSwapBacked(page);
 				set_page_private(page, entry.val);
 				lru_gen_swap_refault(page, entry);
+				if (!lru_gen_enabled()) {
+					SetPageWorkingset(page);
+					spin_lock_irq(&page_pgdat(page)->lru_lock);
+					lru_note_cost_page(page);
+					spin_unlock_irq(&page_pgdat(page)->lru_lock);
+				}
 				lru_cache_add_anon(page);
 				swap_readpage(page, true);
 			}
