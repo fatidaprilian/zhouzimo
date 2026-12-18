@@ -62,6 +62,7 @@
 #include <linux/preempt.h>
 #include <linux/spinlock.h>
 #include <linux/shrinker.h>
+#include <linux/swap.h>
 #include <linux/oom.h>
 #include <linux/types.h>
 #include <linux/debugfs.h>
@@ -2212,7 +2213,7 @@ static unsigned long __zs_compact(struct zs_pool *pool,
 		src_zspage = NULL;
 
 		if (get_fullness_group(class, dst_zspage) == ZS_INUSE_RATIO_100
-		    || rwlock_is_contended(&pool->lock)) {
+		    || rwlock_is_contended(&pool->lock) || need_resched()) {
 			putback_zspage(class, dst_zspage);
 			dst_zspage = NULL;
 
@@ -2278,13 +2279,12 @@ static unsigned long zs_shrinker_scan(struct shrinker *shrinker,
 			shrinker);
 
 	/*
-	 * Manual 4.19 adaptation of mainline shrinker-bypass logic:
-	 * critical (OOM_SCORE_ADJ <= -900, see include/linux/oom.h) tasks
-	 * already bypass shrink_slab in mm/vmscan.c, so bypass here as well
-	 * to avoid pool->lock contention on the UI-critical path.
-	 * No lock is held at entry; returning SHRINK_STOP is safe.
+	 * Keep synchronous pool-wide compaction in kswapd only; direct
+	 * reclaimers and critical (OOM_SCORE_ADJ <= -900) tasks skip
+	 * shrinker compaction so foreground paths are not stalled on
+	 * write_lock(&pool->lock).
 	 */
-	if (task_is_critical())
+	if (!current_is_kswapd() || task_is_critical())
 		return SHRINK_STOP;
 
 	/*
@@ -2307,7 +2307,7 @@ static unsigned long zs_shrinker_count(struct shrinker *shrinker,
 			shrinker);
 
 	/* Paired with zs_shrinker_scan() bypass above. */
-	if (task_is_critical())
+	if (!current_is_kswapd() || task_is_critical())
 		return 0;
 
 	for (i = ZS_SIZE_CLASSES - 1; i >= 0; i--) {
