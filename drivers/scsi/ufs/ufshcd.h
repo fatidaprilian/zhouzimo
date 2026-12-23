@@ -273,12 +273,14 @@ struct ufs_query {
 /**
  * struct ufs_dev_cmd - all assosiated fields with device management commands
  * @type: device management command type - Query, NOP OUT
+ * @stalled: mask of a timed-out slot still owned by hardware (host_lock)
  * @lock: lock to allow one command at a time
  * @complete: internal commands completion
  * @tag_wq: wait queue until free command slot is available
  */
 struct ufs_dev_cmd {
 	enum dev_cmd_type type;
+	u32 stalled;
 	struct mutex lock;
 	struct completion *complete;
 	wait_queue_head_t tag_wq;

@@ -470,6 +470,8 @@ static struct ufs_dev_fix ufs_fixups[] = {
 	END_FIX
 };
 
+static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
+					unsigned long completed_reqs);
 static irqreturn_t ufshcd_intr(int irq, void *__hba);
 static irqreturn_t ufshcd_tmc_handler(struct ufs_hba *hba);
 static void ufshcd_async_scan(void *data, async_cookie_t cookie);
@@ -4155,6 +4157,13 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 		has_read_lock = true;
 	}
 
+	lockdep_assert_held(&hba->dev_cmd.lock);
+	/* A late completion must never signal a subsequent command's waiter. */
+	if (smp_load_acquire(&hba->dev_cmd.stalled)) {
+		err = -EBUSY;
+		goto out_unlock;
+	}
+
 	/*
 	 * Get free slot, sleep if slots are unavailable.
 	 * Even though we use wait_event() which sleeps indefinitely,
@@ -4168,8 +4177,6 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 	err = ufshcd_compose_dev_cmd(hba, lrbp, cmd_type, tag);
 	if (unlikely(err))
 		goto out_put_tag;
-
-	hba->dev_cmd.complete = &wait;
 
 	ufshcd_add_query_upiu_trace(hba, tag, "query_send");
 	/* Make sure descriptors are ready before ringing the doorbell */
@@ -7481,7 +7488,8 @@ skip_pending_xfer_clear:
 		 * If there is no slot empty at this moment then free up last
 		 * slot forcefully.
 		 */
-		if (hba->outstanding_reqs == max_doorbells)
+		if (!hba->dev_cmd.stalled &&
+		    hba->outstanding_reqs == max_doorbells)
 			__ufshcd_transfer_req_compl(hba,
 						    (1UL << (hba->nutrs - 1)));
 
