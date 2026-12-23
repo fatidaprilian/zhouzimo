@@ -5676,7 +5676,7 @@ static void try_to_inc_max_seq_nowalk(struct mem_cgroup *memcg,
 	spin_unlock(&mm_list->lock);
 
 	if (success)
-		inc_max_seq(lruvec, max_seq, swappiness);
+		inc_max_seq(lruvec, max_seq, swappiness > 0, true);
 }
 
 void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid)
