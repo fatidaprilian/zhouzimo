@@ -3487,7 +3487,7 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 	return 0;
 }
 
-void sched_cgroup_fork(struct task_struct *p)
+void sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *args)
 {
 	unsigned long flags;
 
@@ -3497,12 +3497,12 @@ void sched_cgroup_fork(struct task_struct *p)
 	 */
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
 #ifdef CONFIG_CGROUP_SCHED
-	if (1) {
+	{
 		struct task_group *tg;
-		tg = container_of(task_css_check(p, cpu_cgrp_id, true),
+
+		tg = container_of(args->cset->subsys[cpu_cgrp_id],
 				  struct task_group, css);
-		tg = autogroup_task_group(p, tg);
-		p->sched_task_group = tg;
+		p->sched_task_group = autogroup_task_group(p, tg);
 	}
 #endif
 	rseq_migrate(p);
