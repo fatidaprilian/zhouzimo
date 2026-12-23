@@ -1737,11 +1737,10 @@ thermal_sconfig_store(struct device *dev,
 	int ret, val = -1;
 
 	ret = kstrtoint(buf, 10, &val);
-
-	atomic_set(&switch_mode, val);
-
 	if (ret)
 		return ret;
+
+	atomic_set(&switch_mode, val);
 	return len;
 }
 
