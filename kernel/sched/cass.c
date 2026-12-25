@@ -148,7 +148,7 @@ static __always_inline
 bool cass_cpu_better(const struct cass_cpu_cand *a,
 		     const struct cass_cpu_cand *b, unsigned long p_util,
 		     int this_cpu, int prev_cpu, int prev_llc_id, bool sync,
-		     bool latency_sensitive, unsigned int *nr_cands)
+		     bool latency_sensitive, bool rt, unsigned int *nr_cands)
 {
 #define cass_cmp(a, b) ({ res = (a) - (b); })
 #define cass_eq(a, b) ({ res = (a) == (b); })
@@ -174,10 +174,12 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 	if (cass_cmp(b->eff_rank, a->eff_rank))
 		goto done;
 
-	/* Prefer the CPU that isn't the single fastest one in the system,
-	 * but allow latency-sensitive tasks to utilize the prime core.
+	/*
+	 * Prefer the CPU that isn't the single fastest one in the system,
+	 * unless a CFS task is latency-sensitive (e.g. heavy render workers).
+	 * Keep routine RT tasks off the prime core when Silver/Gold suffice.
 	 */
-	if (!latency_sensitive &&
+	if ((!latency_sensitive || rt) &&
 	    cass_cmp(cass_prime_cpu(b), cass_prime_cpu(a)))
 		goto done;
 
@@ -342,7 +344,10 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 			if (!has_idle &&
 			    fits_capacity(p_util, curr->cap_max) &&
 			    uc_min <= arch_scale_min_freq_capacity(cpu) &&
-			    !cass_prime_cpu(curr)) {
+			    !cass_prime_cpu(curr) &&
+			    !(best != curr && best->eff_rank == 0 &&
+			      best->nr_running < 2 &&
+			      curr->cap_orig > best->cap_orig)) {
 				/* Discard any previous non-idle candidate */
 				best = curr;
 				has_idle = true;
@@ -416,7 +421,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		 */
 		if (best == curr ||
 		    cass_cpu_better(curr, best, p_util, this_cpu, prev_cpu,
-				    prev_llc_id, sync, latency_sensitive,
+				    prev_llc_id, sync, latency_sensitive, rt,
 				    &nr_cands)) {
 			best = curr;
 			cidx ^= 1;
