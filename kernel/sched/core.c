@@ -8417,15 +8417,15 @@ static void uclamp_set(struct cgroup_subsys_state *css)
 		{"top-app",             "5",  "max", 1, 20480,	-1},
 		{"rt",			"0", "max", 0, 20480,	-1},
 		{"nnapi-hal",		"0", "max", 0, 20480,	-1},
-		{"foreground",          "0",  "80",  0, 12288,	-1},
+		{"foreground",          "0",  "70",  0, 12288,	-1},
 		{"camera-daemon",       "0", "max", 0, 20480,	-1},
 		{"system",              "0", "max", 0, 20480,	-1},
 		{"dex2oat",             "0",  "20",  0, 	 512,	100000},
-		{"background",          "0", "30",  0,  1024,	400000},
-		{"system-background",   "0", "50",  0, 10240,	400000},
+		{"background",          "0", "20",  0,  1024,	400000},
+		{"system-background",   "0", "30",  0, 10240,	400000},
 	};
 
-        if(!css->cgroup->kn)
+        if (!css->cgroup || !css->cgroup->kn)
                 return;
 
 	for (i = 0; i < ARRAY_SIZE(tgts); i++) {

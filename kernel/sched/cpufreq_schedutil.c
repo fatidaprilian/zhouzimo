@@ -54,6 +54,7 @@ struct sugov_cpu {
 	u64			last_update;
 
 	unsigned long		util;
+	unsigned long		raw_util;
 
 	unsigned long		bw_min;
 
@@ -278,10 +279,23 @@ unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
 static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost)
 {
 	unsigned long min, max, util = cpu_util_cfs(cpu_rq(sg_cpu->cpu));
+	unsigned long prev_raw_util = sg_cpu->raw_util;
 
 	util = effective_cpu_util(sg_cpu->cpu, util, &min, &max);
-	util = max(util, boost);
+	sg_cpu->raw_util = util;
 	sg_cpu->bw_min = min;
+
+	/*
+	 * Skip the +25% DVFS headroom when utilization is decaying and no
+	 * iowait boost is active so OPP settles faster without slowing
+	 * ramp-up; keep uclamp/DL/IRQ min and max clamping intact.
+	 */
+	if (util < prev_raw_util && !boost) {
+		sg_cpu->util = max(min, min(util, max));
+		return;
+	}
+
+	util = max(util, boost);
 	sg_cpu->util = sugov_effective_cpu_perf(sg_cpu->cpu, util, min, max);
 }
 
@@ -344,10 +358,12 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 		return;
 	sg_cpu->iowait_boost_pending = true;
 
-	/* Double the boost at each request */
+	/* Step boost linearly on successive IO wakeups instead of doubling */
 	if (sg_cpu->iowait_boost) {
 		sg_cpu->iowait_boost =
-			min_t(unsigned int, sg_cpu->iowait_boost << 1, SCHED_CAPACITY_SCALE);
+			min_t(unsigned int,
+			      sg_cpu->iowait_boost + IOWAIT_BOOST_MIN,
+			      SCHED_CAPACITY_SCALE);
 		return;
 	}
 
