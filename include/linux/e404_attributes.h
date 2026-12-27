@@ -34,5 +34,6 @@ extern int early_effcpu;
 extern int early_rom_type;
 extern int early_dtbo_type;
 extern int early_batt_profile;
+extern int early_selinux_spoof;
 
 #endif /* _E404_ATTRIBUTES_H */

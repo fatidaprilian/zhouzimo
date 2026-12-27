@@ -22,6 +22,12 @@ int early_batt_profile = 2;
 #else
 int early_batt_profile = 1;
 #endif
+/*
+ * Runtime gate for the SELinux enforcing spoof: defaults OFF (fail-safe
+ * enforcing) even when CONFIG_SELINUX_SPOOF=y is compiled in. AnyKernel3
+ * enables it explicitly via e404_args=...,selinux_spoof_on at flash time.
+ */
+int early_selinux_spoof;
 
 struct e404_attributes e404_data = {
     .effcpu                     = 0,
@@ -77,6 +83,10 @@ static int __init parse_e404_args(char *str)
             early_batt_profile = 1;
         else if (strcmp(arg, "batt_5k") == 0)
             early_batt_profile = 2;
+        else if (strcmp(arg, "selinux_spoof_on") == 0)
+            early_selinux_spoof = 1;
+        else if (strcmp(arg, "selinux_spoof_off") == 0)
+            early_selinux_spoof = 0;
         else
             pr_alert("E404: Unknown flag: %s\n", arg);
     }

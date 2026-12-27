@@ -188,6 +188,28 @@ jobs:
                   '  sleep 0.4\n'
                   '  echo "$SELECT_RESULT"',
               ),
+              (
+                  '  ui_print " Manual configuration done !" " "',
+                  '  # SELinux enforce spoof selection\n'
+                  '  select_option "SELinux Enforce Spoof" "Spoof ON" "Spoof OFF"\n'
+                  '  spoof_sel="$SELECT_RESULT"\n'
+                  '  case "$spoof_sel" in\n'
+                  '    *ON*) spoof="selinux_spoof_on" ;;\n'
+                  '    *) spoof="selinux_spoof_off" ;;\n'
+                  '  esac\n\n'
+                  '  ui_print " Manual configuration done !" " "',
+              ),
+              (
+                  '  ui_print " " " Auto configuration done !" " "',
+                  '  spoof="selinux_spoof_off"\n\n'
+                  '  ui_print " " " Auto configuration done !" " "',
+              ),
+              (
+                  'ui_print " $rom,$dtbo,$dtb,$batt"\n'
+                  'patch_cmdline "e404_args" "e404_args=$rom,$dtbo,$dtb,$batt"',
+                  'ui_print " $rom,$dtbo,$dtb,$batt,$spoof"\n'
+                  'patch_cmdline "e404_args" "e404_args=$rom,$dtbo,$dtb,$batt,$spoof"',
+              ),
           ]
 
           for old, new in replacements:

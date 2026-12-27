@@ -123,15 +123,34 @@ static void selinux_fs_info_free(struct super_block *sb)
 #define SEL_INO_MASK			0x00ffffff
 
 #define TMPBUFLEN	12
+
+/*
+ * Runtime gate for the enforcing spoof: when CONFIG_SELINUX_SPOOF and
+ * CONFIG_E404_ATTRIBUTES are enabled, early_selinux_spoof defaults OFF
+ * (0) and is enabled only via e404_args selinux_spoof_on at flash time.
+ */
+static inline bool sel_spoof_enabled(void)
+{
+#if defined(CONFIG_SELINUX_SPOOF) && defined(CONFIG_E404_ATTRIBUTES)
+	return early_selinux_spoof;
+#else
+	return false;
+#endif
+}
+
 static ssize_t sel_read_enforce(struct file *filp, char __user *buf,
 				size_t count, loff_t *ppos)
 {
 	struct selinux_fs_info *fsi = file_inode(filp)->i_sb->s_fs_info;
 	char tmpbuf[TMPBUFLEN];
 	ssize_t length;
+	bool hide = false;
+
+	if (sel_spoof_enabled())
+		hide = true;
 
 	length = scnprintf(tmpbuf, TMPBUFLEN, "%d",
-			   enforcing_enabled(fsi->state));
+			   hide ? 1 : enforcing_enabled(fsi->state));
 	return simple_read_from_buffer(buf, count, ppos, tmpbuf, length);
 }
 
@@ -161,7 +180,10 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 	if (sscanf(page, "%d", &new_value) != 1)
 		goto out;
 
-	new_value = !!new_value;
+	if (sel_spoof_enabled())
+		new_value = 0;
+	else
+		new_value = !!new_value;
 
 	old_value = enforcing_enabled(state);
 	if (new_value != old_value) {
@@ -224,7 +246,12 @@ static const struct file_operations sel_handle_unknown_ops = {
 static int sel_open_handle_status(struct inode *inode, struct file *filp)
 {
 	struct selinux_fs_info *fsi = file_inode(filp)->i_sb->s_fs_info;
-	struct page    *status = selinux_kernel_status_page(fsi->state);
+	struct page    *status;
+
+	if (sel_spoof_enabled())
+		status = selinux_kernel_spoof_status_page(fsi->state);
+	else
+		status = selinux_kernel_status_page(fsi->state);
 
 	if (!status)
 		return -ENOMEM;

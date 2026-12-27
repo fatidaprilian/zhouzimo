@@ -100,3 +100,15 @@ config SECURITY_SELINUX_SIDTAB_HASH_BITS
 	  collisions may be viewed at /sys/fs/selinux/ss/sidtab_hash_stats. If
 	  chain lengths are high (e.g. > 20) then selecting a higher value here
 	  will ensure that lookups times are short and stable.
+
+config SELINUX_SPOOF
+	bool "Spoof SELinux enforcing status"
+	depends on SECURITY_SELINUX
+	default y
+	help
+	  Report SELinux as enforcing (enforce node and mmap status page)
+	  to every userspace reader and ignore writes to the enforcing node
+	  while enabled at runtime. Compiled in by default, but disabled at
+	  runtime unless AnyKernel3 passes selinux_spoof_on via e404_args.
+
+	  If unsure, say N.
