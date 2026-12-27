@@ -1960,7 +1960,8 @@ putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list,
 			continue;
 		}
 
-		lruvec = mem_cgroup_page_lruvec(page, pgdat);
+		/* Add side after isolation: gen flags already cleared. */
+		lruvec = mem_cgroup_page_lruvec_live(page, pgdat);
 
 		SetPageLRU(page);
 		/*
@@ -2025,7 +2026,8 @@ putback_inactive_pages_tail(struct lruvec *lruvec, struct list_head *page_list)
 			continue;
 		}
 
-		lruvec = mem_cgroup_page_lruvec(page, pgdat);
+		/* Add side after isolation: gen flags already cleared. */
+		lruvec = mem_cgroup_page_lruvec_live(page, pgdat);
 
 		SetPageLRU(page);
 		add_page_to_lru_list_tail(page, lruvec);
@@ -2208,7 +2210,8 @@ static unsigned move_active_pages_to_lru(struct lruvec *lruvec,
 
 	while (!list_empty(list)) {
 		page = lru_to_page(list);
-		lruvec = mem_cgroup_page_lruvec(page, pgdat);
+		/* Add side after isolation: gen flags already cleared. */
+		lruvec = mem_cgroup_page_lruvec_live(page, pgdat);
 
 		VM_BUG_ON_PAGE(PageLRU(page), page);
 		list_del(&page->lru);
@@ -2758,6 +2761,17 @@ static struct lruvec *get_lruvec(struct mem_cgroup *memcg, int nid)
 #endif
 	VM_WARN_ON_ONCE(!mem_cgroup_disabled());
 
+	return pgdat ? &pgdat->lruvec : NULL;
+}
+
+static struct lruvec *get_reparent_lruvec(struct mem_cgroup *memcg, int nid)
+{
+	struct pglist_data *pgdat = NODE_DATA(nid);
+
+#ifdef CONFIG_MEMCG
+	if (memcg && memcg->nodeinfo[nid])
+		return get_lruvec(memcg, nid);
+#endif
 	return pgdat ? &pgdat->lruvec : NULL;
 }
 
@@ -4004,12 +4018,18 @@ next:
 	return success;
 }
 
+/*
+ * @max_restarts: maximum number of inc_min_seq() yield/retry rounds. Zero
+ * means unlimited for normal aging callers; the memcg reparenting nowalk
+ * path passes a bound so css_offline() cannot spin under cgroup_mutex.
+ */
 static bool inc_max_seq(struct lruvec *lruvec, unsigned long max_seq,
-			bool can_swap, bool force_scan)
+			bool can_swap, bool force_scan, int max_restarts)
 {
 	bool success = true;
 	int prev, next;
 	int type, zone;
+	int restarts = 0;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 restart:
@@ -4039,6 +4059,11 @@ restart:
 
 		if (inc_min_seq(lruvec, type, can_swap))
 			continue;
+
+		if (max_restarts && ++restarts > max_restarts) {
+			success = false;
+			goto unlock;
+		}
 
 		spin_unlock_irq(&pgdat->lru_lock);
 		cond_resched();
@@ -4144,7 +4169,7 @@ done:
 		/* Port of gustarmartins 0ebee38: only wake flushers if this
 		 * caller actually advanced max_seq (no concurrent advancer).
 		 */
-		success = inc_max_seq(lruvec, max_seq, can_swap, force_scan);
+		success = inc_max_seq(lruvec, max_seq, can_swap, force_scan, 0);
 		if (success)
 			wakeup_flusher_threads(WB_REASON_VMSCAN);
 	}
@@ -5676,13 +5701,17 @@ static void try_to_inc_max_seq_nowalk(struct mem_cgroup *memcg,
 	spin_unlock(&mm_list->lock);
 
 	if (success)
-		inc_max_seq(lruvec, max_seq, swappiness > 0, true);
+		inc_max_seq(lruvec, max_seq, swappiness > 0, true,
+			    2 * MAX_NR_GENS);
 }
 
 void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid)
 {
-	struct lruvec *lruvec = get_lruvec(memcg, nid);
+	struct lruvec *lruvec = get_reparent_lruvec(memcg, nid);
 	int type;
+
+	if (!lruvec)
+		return;
 
 	for (type = 0; type < ANON_AND_FILE; type++) {
 		int attempts = 0;
@@ -5758,10 +5787,12 @@ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent,
 	struct lruvec *child_lruvec, *parent_lruvec;
 	struct pglist_data *pgdat = NODE_DATA(nid);
 	int type, zid;
-	enum lru_list lru;
 
-	child_lruvec = get_lruvec(memcg, nid);
-	parent_lruvec = get_lruvec(parent, nid);
+	child_lruvec = get_reparent_lruvec(memcg, nid);
+	parent_lruvec = get_reparent_lruvec(parent, nid);
+
+	if (!child_lruvec || !parent_lruvec)
+		return;
 
 	/*
 	 * lruvec->pgdat is initialized lazily (see mem_cgroup_page_lruvec()
@@ -5787,24 +5818,11 @@ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent,
 			__lru_gen_reparent_memcg(child_lruvec, parent_lruvec, zid, type);
 	}
 
-	for_each_lru(lru) {
-		for (zid = 0; zid < MAX_NR_ZONES; zid++) {
-			struct zone *zone = &pgdat->node_zones[zid];
-			unsigned long size;
-
-			if (!managed_zone(zone))
-				continue;
-
-			size = mem_cgroup_get_zone_lru_size(child_lruvec, lru, zid);
-			if (!size)
-				continue;
-
-			/* Move the accounting, do not duplicate it. */
-			mem_cgroup_update_lru_size(parent_lruvec, lru, zid, size);
-			mem_cgroup_update_lru_size(child_lruvec, lru, zid, -(long)size);
-		}
-	}
-
+	/*
+	 * Do not splice per-zone lru_zone_size here: in 4.19 that array is
+	 * only maintained by legacy LRU paths, so moving it on mixed state
+	 * drives child counters negative when legacy pages are later deleted.
+	 */
 	spin_unlock_irq(&pgdat->lru_lock);
 }
 #endif

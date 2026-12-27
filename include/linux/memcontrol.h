@@ -395,7 +395,10 @@ out:
 	return lruvec;
 }
 
-struct lruvec *mem_cgroup_page_lruvec(struct page *, struct pglist_data *);
+struct lruvec *mem_cgroup_page_lruvec(struct page *page,
+				      struct pglist_data *pgdat);
+struct lruvec *mem_cgroup_page_lruvec_live(struct page *page,
+					   struct pglist_data *pgdat);
 
 bool task_in_mem_cgroup(struct task_struct *task, struct mem_cgroup *memcg);
 struct mem_cgroup *mem_cgroup_from_task(struct task_struct *p);
@@ -718,29 +721,57 @@ static inline void mod_lruvec_state(struct lruvec *lruvec,
  * pinning); a non-dying memcg resolves to its own lruvec. On return the
  * per-node pgdat->lru_lock is held (4.19 lruvecs share the pgdat lock).
  */
-static inline struct lruvec *lruvec_live_lock_irq(struct lruvec *lruvec)
+/*
+ * Walk up to the nearest live ancestor while holding the RCU read lock.
+ * Unlike mainline, 4.19's cgroup core queues css destroy work with plain
+ * queue_work(), not queue_rcu_work(), so css_offline (which splices the
+ * lists) does NOT wait for an RCU grace period. Callers must re-check
+ * after taking pgdat->lru_lock (see lruvec_live_lock_irq()).
+ */
+static inline struct lruvec *__lruvec_get_live(struct lruvec *lruvec)
 {
 #ifdef CONFIG_MEMCG
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 
-	rcu_read_lock();
-
-	/*
-	 * The memcg can be NULL when the memory controller is disabled.
-	 * Otherwise, the caller keeps the memcg owning @lruvec alive.
-	 */
 	while (unlikely(memcg && css_is_dying(&memcg->css))) {
-		memcg = parent_mem_cgroup(memcg);
+		/*
+		 * parent_mem_cgroup() returns NULL when memory.parent is
+		 * clear; fall back to root_mem_cgroup instead of passing
+		 * NULL into mem_cgroup_lruvec().
+		 */
+		memcg = parent_mem_cgroup(memcg) ?: root_mem_cgroup;
 		lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	}
+#endif
+	return lruvec;
+}
 
-	spin_lock_irq(&pgdat->lru_lock);
+static inline struct lruvec *lruvec_live_lock_irq(struct lruvec *lruvec)
+{
+#ifdef CONFIG_MEMCG
+	struct lruvec *live;
+	struct pglist_data *pgdat;
+
+	rcu_read_lock();
+	for (;;) {
+		live = __lruvec_get_live(lruvec);
+		pgdat = lruvec_pgdat(live);
+		spin_lock_irq(&pgdat->lru_lock);
+		/*
+		 * Re-check under lru_lock: the memcg may have started dying
+		 * (and css_offline may have run the splice under this same
+		 * lock) after the unlocked check above. All lruvecs of a
+		 * node share @pgdat, so re-resolve without dropping the lock.
+		 */
+		if (likely(live == __lruvec_get_live(live)))
+			return live;
+		spin_unlock_irq(&pgdat->lru_lock);
+	}
 #else
 	spin_lock_irq(&lruvec_pgdat(lruvec)->lru_lock);
-#endif
-
 	return lruvec;
+#endif
 }
 
 static inline void lruvec_unlock_irq(struct lruvec *lruvec)
@@ -948,6 +979,12 @@ static inline struct lruvec *mem_cgroup_lruvec(struct pglist_data *pgdat,
 
 static inline struct lruvec *mem_cgroup_page_lruvec(struct page *page,
 						    struct pglist_data *pgdat)
+{
+	return &pgdat->lruvec;
+}
+
+static inline struct lruvec *
+mem_cgroup_page_lruvec_live(struct page *page, struct pglist_data *pgdat)
 {
 	return &pgdat->lruvec;
 }

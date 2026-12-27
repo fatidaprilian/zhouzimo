@@ -975,6 +975,13 @@ static void __pagevec_lru_add_fn(struct page *page, struct lruvec *lruvec,
 {
 	int was_unevictable = TestClearPageUnevictable(page);
 
+	/*
+	 * Add-side re-resolve: pages reaching here after isolation have
+	 * cleared gen flags, so ensure reparented pages land on the live
+	 * ancestor instead of a dying memcg.
+	 */
+	lruvec = mem_cgroup_page_lruvec_live(page, lruvec_pgdat(lruvec));
+
 	VM_BUG_ON_PAGE(PageLRU(page), page);
 
 	SetPageLRU(page);

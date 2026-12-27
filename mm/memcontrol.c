@@ -1127,6 +1127,21 @@ int mem_cgroup_scan_tasks(struct mem_cgroup *memcg,
  * and putback protocol: the LRU lock must be held, and the page must
  * either be PageLRU() or the caller must have isolated/allocated it.
  */
+/*
+ * Resolve the nearest non-dying ancestor for a dying memcg, falling back
+ * to root_mem_cgroup when memory.parent is clear. Callers must pin @memcg
+ * (a page charge does), which also pins its ancestors.
+ */
+static struct mem_cgroup *memcg_live_ancestor(struct mem_cgroup *memcg)
+{
+	while (memcg && css_is_dying(&memcg->css)) {
+		struct mem_cgroup *parent = parent_mem_cgroup(memcg);
+
+		memcg = parent ?: root_mem_cgroup;
+	}
+	return memcg;
+}
+
 struct lruvec *mem_cgroup_page_lruvec(struct page *page, struct pglist_data *pgdat)
 {
 	struct mem_cgroup_per_node *mz;
@@ -1146,6 +1161,16 @@ struct lruvec *mem_cgroup_page_lruvec(struct page *page, struct pglist_data *pgd
 	if (!memcg)
 		memcg = root_mem_cgroup;
 
+	/*
+	 * MGLRU reparenting splices a dying memcg's generation list into the
+	 * live ancestor at css_offline, but 4.19 has no objcg to redirect
+	 * page->mem_cgroup. Resolve gen-managed pages to the live ancestor
+	 * while their gen flags are still intact so del accounting does not
+	 * drift on the dead child lruvec.
+	 */
+	if (lru_gen_enabled() && page_lru_gen(page) >= 0)
+		memcg = memcg_live_ancestor(memcg);
+
 	mz = mem_cgroup_page_nodeinfo(memcg, page);
 	lruvec = &mz->lruvec;
 out:
@@ -1157,6 +1182,26 @@ out:
 	if (unlikely(lruvec->pgdat != pgdat))
 		lruvec->pgdat = pgdat;
 	return lruvec;
+}
+
+/*
+ * mem_cgroup_page_lruvec_live - lruvec for (re-)adding a page to LRU
+ *
+ * Add-side counterpart used after isolation, when lru_gen_del_page() has
+ * already cleared the gen flags that mem_cgroup_page_lruvec() checks.
+ */
+struct lruvec *mem_cgroup_page_lruvec_live(struct page *page,
+					   struct pglist_data *pgdat)
+{
+	struct mem_cgroup *memcg;
+
+	if (mem_cgroup_disabled() || !lru_gen_enabled())
+		return mem_cgroup_page_lruvec(page, pgdat);
+
+	memcg = page->mem_cgroup ?: root_mem_cgroup;
+	memcg = memcg_live_ancestor(memcg);
+
+	return mem_cgroup_lruvec(pgdat, memcg);
 }
 
 /**
@@ -2423,7 +2468,8 @@ static void unlock_page_lru(struct page *page, int isolated)
 	if (isolated) {
 		struct lruvec *lruvec;
 
-		lruvec = mem_cgroup_page_lruvec(page, zone->zone_pgdat);
+		/* Add side: gen flags were cleared by lock_page_lru() del */
+		lruvec = mem_cgroup_page_lruvec_live(page, zone->zone_pgdat);
 		VM_BUG_ON_PAGE(PageLRU(page), page);
 		SetPageLRU(page);
 		add_page_to_lru_list(page, lruvec);
@@ -4708,50 +4754,24 @@ static void drain_lruvec_stat_cpu(void *info)
 }
 
 /*
- * Move the dying memcg's lruvec base counters to the parent. The
- * reparented pages keep freeing into the parent lruvec stats
- * (folio_lruvec() resolves through the parent after splicing), so
- * without moving the positive bases the parent counters permanently
- * underflow and lruvec_page_state_local() readers such as
- * count_shadow_nodes() see a distorted budget. Per-cpu batches are
- * drained into the bases first below, so the moved totals are
- * complete except for deltas still pending on offline cpus.
+ * Consolidate the dying memcg's percpu lruvec batches into its own bases.
+ * In 4.19 page->mem_cgroup stays on the dying memcg until the last page is
+ * freed (no objcg redirection), so moving base counters to the parent would
+ * permanently over-count the parent and underflow the child.
  */
 static void reparent_lruvec_state_local(struct mem_cgroup *memcg,
 					struct mem_cgroup *parent, int nid)
 {
 	struct mem_cgroup_per_node *pn = mem_cgroup_nodeinfo(memcg, nid);
-	struct mem_cgroup_per_node *parent_pn = mem_cgroup_nodeinfo(parent, nid);
-	int cpu, i;
+	struct mem_cgroup_per_node *parent_pn =
+		mem_cgroup_nodeinfo(parent, nid);
+	int cpu;
 
-	/*
-	 * Flush percpu batches first so the bases moved below are complete.
-	 * Batches still pending on other cpus afterwards stay with the
-	 * dying memcg and are discarded with it (bounded by the charge
-	 * batch threshold); offline cpus cannot be drained this way and
-	 * their pending deltas are likewise discarded, as in stock drain.
-	 */
+	if (!pn || !parent_pn)
+		return;
+
 	for_each_possible_cpu(cpu)
 		smp_call_function_single(cpu, drain_lruvec_stat_cpu, pn, 1);
-
-	for (i = 0; i < NR_LRU_LISTS; i++) {
-		int idx = NR_LRU_BASE + i;
-		long x = atomic_long_read(&pn->lruvec_stat[idx]);
-
-		if (x) {
-			atomic_long_add(x, &parent_pn->lruvec_stat[idx]);
-			atomic_long_add(-x, &pn->lruvec_stat[idx]);
-		}
-	}
-
-	for (i = NR_SLAB_RECLAIMABLE; i <= NR_SLAB_UNRECLAIMABLE; i++) {
-		long x = atomic_long_read(&pn->lruvec_stat[i]);
-
-		if (x) {
-			atomic_long_add(x, &parent_pn->lruvec_stat[i]);
-			atomic_long_add(-x, &pn->lruvec_stat[i]);
-		}
-	}
 }
 
 static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
