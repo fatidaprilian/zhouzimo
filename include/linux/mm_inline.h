@@ -145,14 +145,10 @@ static inline int lru_get_gen_flags(unsigned long flags)
 {
 	int gen = (int)((flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF);
 
-#ifdef CONFIG_LRU_GEN
 	/* The gen is stored offset by one, so zero means off-list */
 	VM_WARN_ON_ONCE(gen > MAX_NR_GENS);
-#endif
 	return gen - 1;
 }
-
-#ifdef CONFIG_LRU_GEN
 
 static inline int lru_tier_from_refs(unsigned int refs)
 {
