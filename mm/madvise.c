@@ -12,6 +12,7 @@
 #include <linux/mempolicy.h>
 #include <linux/page-isolation.h>
 #include <linux/page_idle.h>
+#include <linux/mm_inline.h>
 #include <linux/userfaultfd_k.h>
 #include <linux/hugetlb.h>
 #include <linux/falloc.h>
@@ -319,6 +320,37 @@ static inline bool can_do_file_pageout(struct vm_area_struct *vma)
 		inode_permission(file_inode(vma->vm_file), MAY_WRITE) == 0;
 }
 
+static void madvise_cold_prep_page(struct page *page)
+{
+	/*
+	 * For classical LRU, clear PG_referenced and preserve PG_workingset
+	 * on demoted active pages for PSI refault tracking. For MGLRU,
+	 * MADV_COLD clears refs in deactivate_page() and MADV_PAGEOUT caps
+	 * refs after isolation.
+	 */
+	if (!lru_gen_enabled()) {
+		page_clear_lru_refs(page);
+		if (PageActive(page))
+			SetPageWorkingset(page);
+	} else {
+		test_and_clear_page_young(page);
+	}
+}
+
+static void madvise_pageout_prep_page(struct page *page)
+{
+	unsigned int refs = page_lru_refs(page);
+
+	/*
+	 * Cap workingset refs so MADV_PAGEOUT does not pollute hot-tier
+	 * eviction shadows while keeping PSI workingset classification.
+	 */
+	if (lru_gen_enabled())
+		page_set_lru_refs(page,
+				  refs >= LRU_REFS_WORKINGSET ?
+				  LRU_REFS_WORKINGSET : 0);
+}
+
 static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 				unsigned long addr, unsigned long end,
 				struct mm_walk *walk)
@@ -392,14 +424,15 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 			tlb_remove_pmd_tlb_entry(tlb, pmd, addr);
 		}
 
-		ClearPageReferenced(page);
-		test_and_clear_page_young(page);
+		madvise_cold_prep_page(page);
 		if (pageout) {
 			if (!isolate_lru_page(page)) {
-				if (PageUnevictable(page))
+				if (PageUnevictable(page)) {
 					putback_lru_page(page);
-				else
+				} else {
+					madvise_pageout_prep_page(page);
 					list_add(&page->lru, &page_list);
+				}
 			}
 		} else
 			deactivate_page(page);
@@ -497,14 +530,15 @@ restart:
 		 * As a side effect, it makes confuse idle-page tracking
 		 * because they will miss recent referenced history.
 		 */
-		ClearPageReferenced(page);
-		test_and_clear_page_young(page);
+		madvise_cold_prep_page(page);
 		if (pageout) {
 			if (!isolate_lru_page(page)) {
-				if (PageUnevictable(page))
+				if (PageUnevictable(page)) {
 					putback_lru_page(page);
-				else
+				} else {
+					madvise_pageout_prep_page(page);
 					list_add(&page->lru, &page_list);
+				}
 			}
 		} else
 			deactivate_page(page);

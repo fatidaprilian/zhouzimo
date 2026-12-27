@@ -215,6 +215,8 @@ static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
 
 #ifdef CONFIG_LRU_GEN
 
+#define LRU_REFS_BITS		((LRU_REFS_WIDTH + 2) - 1)
+
 void *lru_gen_eviction(struct page *page)
 {
 	int hist;
@@ -223,11 +225,14 @@ void *lru_gen_eviction(struct page *page)
 	struct lruvec *lruvec;
 	struct lru_gen_struct *lrugen;
 	int type = page_is_file_cache(page);
-	int refs = page_lru_refs(page);
+	unsigned int refs = page_lru_refs(page);
 	int delta = hpage_nr_pages(page);
 	int tier = lru_tier_from_refs(refs);
 	struct mem_cgroup *memcg = page_memcg(page);
 	struct pglist_data *pgdat = page_pgdat(page);
+
+	BUILD_BUG_ON(LRU_GEN_WIDTH + LRU_REFS_BITS >
+		     BITS_PER_LONG - EVICTION_SHIFT);
 
 	if (!mem_cgroup_disabled() && !memcg)
 		return NULL;
@@ -235,18 +240,19 @@ void *lru_gen_eviction(struct page *page)
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	lrugen = &lruvec->lrugen;
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
-	token = (min_seq << LRU_REFS_WIDTH) | max(refs - 1, 0);
+	token = (min_seq << LRU_REFS_BITS) | (refs >> 1);
 
 	hist = lru_hist_from_seq(min_seq);
 	atomic_long_add(delta, &lrugen->evicted[hist][type][tier]);
 
-	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, refs);
+	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, refs & 1);
 }
 
 void lru_gen_refault(struct page *page, void *shadow)
 {
 	bool recent;
-	int hist, tier, refs;
+	int hist, tier;
+	unsigned int refs;
 	int memcg_id;
 	bool workingset;
 	unsigned long token;
@@ -272,8 +278,8 @@ void lru_gen_refault(struct page *page, void *shadow)
 	lrugen = &lruvec->lrugen;
 
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
-	recent = (token >> LRU_REFS_WIDTH) ==
-		 (min_seq & (EVICTION_MASK >> LRU_REFS_WIDTH));
+	recent = (token >> LRU_REFS_BITS) ==
+		 (min_seq & (EVICTION_MASK >> LRU_REFS_BITS));
 
 	/* the page may have migrated to another lruvec since eviction */
 	if (lruvec != mem_cgroup_page_lruvec(page, page_pgdat(page)))
@@ -285,23 +291,23 @@ void lru_gen_refault(struct page *page, void *shadow)
 		goto unlock;
 
 	hist = lru_hist_from_seq(min_seq);
-	/* see the comment in page_lru_refs() */
-	refs = (token & (BIT(LRU_REFS_WIDTH) - 1)) + workingset;
+	refs = ((token & (BIT(LRU_REFS_BITS) - 1)) << 1) + workingset;
 	tier = lru_tier_from_refs(refs);
 	atomic_long_add(delta, &lrugen->refaulted[hist][type][tier]);
-	mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE, delta);
 
-	/*
-	 * Count the following two cases as stalls:
-	 * 1. For pages accessed through page tables, hotter pages pushed out
-	 *    hot pages which refaulted immediately.
-	 * 2. For pages accessed multiple times through file descriptors,
-	 *    they would have been protected by sort_page().
-	 */
-	if (lru_gen_in_fault() || refs >= BIT(LRU_REFS_WIDTH) - 1) {
-		set_mask_bits(&page->flags, 0, LRU_REFS_MASK | BIT(PG_workingset));
-		mod_lruvec_state(lruvec, WORKINGSET_RESTORE, delta);
+	/* Activate fault-driven refaults and restore capped refs. */
+	if (refs >= LRU_REFS_REFERENCED) {
+		if (lru_gen_in_fault()) {
+			SetPageActive(page);
+			mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE, delta);
+		}
+		page_set_lru_refs(page,
+				  min_t(unsigned int, refs,
+					LRU_REFS_PROTECTED));
 	}
+
+	if (lru_refs_is_workingset(refs))
+		mod_lruvec_state(lruvec, WORKINGSET_RESTORE, delta);
 unlock:
 	rcu_read_unlock();
 }

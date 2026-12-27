@@ -288,6 +288,16 @@ static inline int is_active_lru(enum lru_list lru)
  * file descriptors. It requires MAX_NR_TIERS-2 additional bits in page->flags.
  */
 #define MAX_NR_TIERS		4U
+#define LRU_TIER_MIN		0U
+#define LRU_TIER_MAX		(MAX_NR_TIERS - 1)
+
+#define LRU_REFS_REFERENCED	1
+#define LRU_REFS_WORKINGSET	2
+#define LRU_REFS_PROTECTED	3
+#define LRU_REFS_MAX		7
+
+#define LRU_REF_MAPPED		BIT(0)
+#define LRU_REF_EXEC		BIT(1)
 
 #ifndef __GENERATING_BOUNDS_H
 
@@ -297,7 +307,7 @@ struct page_vma_mapped_walk;
 
 #define LRU_GEN_MASK		((BIT(LRU_GEN_WIDTH) - 1) << LRU_GEN_PGOFF)
 #define LRU_REFS_MASK		((BIT(LRU_REFS_WIDTH) - 1) << LRU_REFS_PGOFF)
-#define LRU_REFS_FLAGS		(BIT(PG_referenced) | BIT(PG_workingset))
+#define LRU_REFS_FLAGS		(LRU_REFS_MASK | BIT(PG_referenced) | BIT(PG_workingset))
 
 #ifdef CONFIG_LRU_GEN
 
@@ -346,7 +356,7 @@ struct lru_gen_struct {
 	/* the multi-gen LRU lists, lazily sorted on eviction */
 	struct list_head lists[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
 	/* the multi-gen LRU sizes, eventually consistent */
-	long nr_pages[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
+	atomic_long_t nr_pages[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
 	/* the exponential moving average of refaulted */
 	unsigned long avg_refaulted[ANON_AND_FILE][MAX_NR_TIERS];
 	/* the exponential moving average of evicted+protected */
@@ -411,6 +421,7 @@ void lru_gen_init_lruvec(struct lruvec *lruvec);
 void *lru_gen_eviction(struct page *page);
 void lru_gen_refault(struct page *page, void *shadow);
 void lru_gen_look_around(struct page_vma_mapped_walk *pvmw);
+void page_inc_lru_refs(struct page *page, unsigned int flags);
 
 #ifdef CONFIG_MEMCG
 void lru_gen_init_memcg(struct mem_cgroup *memcg);
@@ -436,6 +447,11 @@ static inline void lru_gen_refault(struct page *page, void *shadow)
 
 static inline void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 {
+}
+
+static inline void page_inc_lru_refs(struct page *page, unsigned int flags)
+{
+	VM_WARN_ON_ONCE(1);
 }
 
 #ifdef CONFIG_MEMCG

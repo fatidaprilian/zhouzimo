@@ -781,6 +781,45 @@ static inline void lruvec_unlock_irq(struct lruvec *lruvec)
 	rcu_read_unlock();
 #endif
 }
+
+/*
+ * Resolve a page's live lruvec under RCU and acquire pgdat->lru_lock with
+ * IRQ state saved, re-checking under the lock for 4.19's queue_work()
+ * css_offline RCU gap. Pair with page_lruvec_live_unlock_irqrestore().
+ */
+static inline struct lruvec *
+page_lruvec_live_lock_irqsave(struct page *page, unsigned long *flags)
+{
+#ifdef CONFIG_MEMCG
+	struct lruvec *live;
+	struct pglist_data *pgdat;
+
+	rcu_read_lock();
+	for (;;) {
+		live = __lruvec_get_live(mem_cgroup_page_lruvec(page,
+								page_pgdat(page)));
+		pgdat = lruvec_pgdat(live);
+		spin_lock_irqsave(&pgdat->lru_lock, *flags);
+		if (likely(live == __lruvec_get_live(live)))
+			return live;
+		spin_unlock_irqrestore(&pgdat->lru_lock, *flags);
+	}
+#else
+	struct lruvec *lruvec = mem_cgroup_page_lruvec(page, page_pgdat(page));
+
+	spin_lock_irqsave(&lruvec_pgdat(lruvec)->lru_lock, *flags);
+	return lruvec;
+#endif
+}
+
+static inline void
+page_lruvec_live_unlock_irqrestore(struct lruvec *lruvec, unsigned long flags)
+{
+	spin_unlock_irqrestore(&lruvec_pgdat(lruvec)->lru_lock, flags);
+#ifdef CONFIG_MEMCG
+	rcu_read_unlock();
+#endif
+}
 static inline void __mod_lruvec_page_state(struct page *page,
 					   enum node_stat_item idx, int val)
 {
