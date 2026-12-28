@@ -72,8 +72,10 @@
 static void retrigger_next_event(void *arg);
 
 /* Serialized by the destination base lock; repeated kicks can coalesce. */
-static DEFINE_PER_CPU(call_single_data_t, hrtimer_retrigger) =
-	CSD_INIT(retrigger_next_event, NULL);
+static DEFINE_PER_CPU(call_single_data_t, hrtimer_retrigger) = {
+	.func = retrigger_next_event,
+	.info = NULL,
+};
 
 static inline bool hrtimer_base_is_online(struct hrtimer_cpu_base *base)
 {
@@ -210,7 +212,7 @@ static bool hrtimer_suitable_target(struct hrtimer *timer,
 
 static int hrtimer_migration_target(const struct cpumask *mask)
 {
-	int cpu = cpumask_any_and(mask, housekeeping_cpumask(HK_TYPE_TIMER));
+	int cpu = cpumask_any_and(mask, housekeeping_cpumask(HK_FLAG_TIMER));
 
 	/* This tree does not prevent offlining the last timer housekeeper. */
 	return cpu < nr_cpu_ids ? cpu : cpumask_first(mask);
