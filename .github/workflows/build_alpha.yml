@@ -164,14 +164,14 @@ jobs:
           cp kernel/out/arch/arm64/boot/dtb AnyKernel3/${TARGET}-dtb
           cp kernel/out/arch/arm64/boot/dtbo.img AnyKernel3/${TARGET}-dtbo.img
 
-          sed -i "s/devicename=.*/devicename=munch/" AnyKernel3/anykernel.sh
+          sed -i "s/^DEVICE_TARGET=.*/DEVICE_TARGET=munch/" AnyKernel3/anykernel.sh
           sed -i 's|^kernel.string=.*|kernel.string=\\\\ Zhouzimo Kernel (E404R Base) \\\\|' AnyKernel3/anykernel.sh
-          sed -i 's| E404R Kernel @ Project113 | Zhouzimo Kernel (Based on E404R @ Project113) |' AnyKernel3/anykernel.sh
+          sed -i 's| Custom Kernel by Project 113 | Zhouzimo Kernel (Based on E404R @ Project113) |' AnyKernel3/tools/sm8250_install.sh
 
           python3 - <<'PY'
           from pathlib import Path
 
-          p = Path("AnyKernel3/anykernel.sh")
+          p = Path("AnyKernel3/tools/sm8250_install.sh")
           src = p.read_text()
 
           replacements = [
@@ -204,9 +204,9 @@ jobs:
                   '  fi',
               ),
               (
-                  '        ui_print "  Selected : Manual Configuration" " "\n'
+                  '        ui_print " --> Selected : Manual setup" " "\n'
                   '        configure_manual',
-                  '        ui_print "  Selected : Manual Configuration" " "\n'
+                  '        ui_print " --> Selected : Manual setup" " "\n'
                   '        sleep 0.5\n'
                   '        configure_manual',
               ),
@@ -220,7 +220,7 @@ jobs:
                   '  echo "$SELECT_RESULT"',
               ),
               (
-                  '  ui_print " Manual configuration done !" " "',
+                  '  ui_print " Manual setup done !" " "',
                   '  # SELinux enforce spoof selection\n'
                   '  select_option "SELinux Enforce Spoof" "Spoof ON" "Spoof OFF"\n'
                   '  spoof_sel="$SELECT_RESULT"\n'
@@ -228,23 +228,23 @@ jobs:
                   '    *ON*) spoof="selinux_spoof_on" ;;\n'
                   '    *) spoof="selinux_spoof_off" ;;\n'
                   '  esac\n\n'
-                  '  ui_print " Manual configuration done !" " "',
+                  '  ui_print " Manual setup done !" " "',
               ),
               (
-                  '  ui_print " " " Auto configuration done !" " "',
+                  '  ui_print " " " Auto setup done !" " "',
                   '  spoof="selinux_spoof_off"\n\n'
-                  '  ui_print " " " Auto configuration done !" " "',
+                  '  ui_print " " " Auto setup done !" " "',
               ),
               (
-                  'ui_print " $rom,$dtbo,$dtb,$batt"\n'
+                  'ui_print " e404_args=$rom,$dtbo,$dtb,$batt"\n'
                   'patch_cmdline "e404_args" "e404_args=$rom,$dtbo,$dtb,$batt"',
-                  'ui_print " $rom,$dtbo,$dtb,$batt,$spoof"\n'
+                  'ui_print " e404_args=$rom,$dtbo,$dtb,$batt,$spoof"\n'
                   'patch_cmdline "e404_args" "e404_args=$rom,$dtbo,$dtb,$batt,$spoof"',
               ),
           ]
 
           for old, new in replacements:
-              assert old in src, f"Missing expected snippet in anykernel.sh:\n{old}"
+              assert old in src, f"Missing expected snippet in tools/sm8250_install.sh:\n{old}"
               src = src.replace(old, new, 1)
 
           p.write_text(src)
