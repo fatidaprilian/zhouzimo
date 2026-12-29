@@ -189,6 +189,16 @@ jobs:
                   '  echo "$SELECT_RESULT"',
               ),
               (
+                  '  select_option "CPU frequency table" "Yes" "Default"\n'
+                  '  dtb_sel="$SELECT_RESULT"\n'
+                  '  case "$dtb_sel" in\n'
+                  '    *Yes*) dtb="dtb_effcpu" ;;',
+                  '  select_option "CPU frequency table" "EffCPU" "Default"\n'
+                  '  dtb_sel="$SELECT_RESULT"\n'
+                  '  case "$dtb_sel" in\n'
+                  '    *EffCPU*) dtb="dtb_effcpu" ;;',
+              ),
+              (
                   '  ui_print " Manual setup done !" " "',
                   '  # SELinux enforce spoof selection\n'
                   '  select_option "SELinux Enforce Spoof" "Spoof ON" "Spoof OFF"\n'
