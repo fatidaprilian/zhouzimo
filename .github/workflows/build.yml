@@ -189,7 +189,7 @@ jobs:
                   '  echo "$SELECT_RESULT"',
               ),
               (
-                  '  select_option "CPU frequency table" "Yes" "Default"\n'
+                  '  select_option "Efficient CPU frequency table" "Yes" "Default"\n'
                   '  dtb_sel="$SELECT_RESULT"\n'
                   '  case "$dtb_sel" in\n'
                   '    *Yes*) dtb="dtb_effcpu" ;;',
